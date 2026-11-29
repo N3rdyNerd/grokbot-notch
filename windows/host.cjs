@@ -3,6 +3,18 @@ const { spawn } = require("node:child_process");
 const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
+const {
+  DEFAULT_SETTINGS,
+  chordEdges,
+  formatChord,
+  normalizeSettings,
+  parseKeyStateLine,
+  presentSettings,
+  toAccelerator,
+  validateSettingsPatch,
+  watchedVirtualKeys
+} = require("./shortcuts.cjs");
+const { loadSettings, saveSettings } = require("./settings-store.cjs");
 
 function bridgeRoot() {
   if (app.isPackaged) return path.join(process.resourcesPath, "bridge");
@@ -22,9 +34,23 @@ const PANEL_HEIGHT = 340;
 
 let notchWindow = null;
 let tray = null;
+let settingsWindow = null;
 let serverProcess = null;
 let cursorTimer = null;
 let ignoringMouse = true;
+let settings = normalizeSettings(DEFAULT_SETTINGS);
+let settingsPath = "";
+let keyWatcher = null;
+let keyWatcherBuffer = "";
+let previousChordDown = null;
+let hotkeysSuspended = false;
+let watcherReady = false;
+let watcherFailures = 0;
+let watcherSignature = "";
+let watcherRestartTimer = null;
+let shortcutFallback = false;
+let fallbackAccelerators = [];
+let quitting = false;
 
 const overlayState = {
   hitRect: { x: 170, y: 0, width: 60, height: 60 },
@@ -587,11 +613,23 @@ function rebuildTrayMenu() {
     click: () => sendCommand({ action: "selectBot", botId: bot.id })
   }));
 
+  const cardShortcut = formatChord(settings.toggleCard);
+  const voiceShortcut = formatChord(settings.voice);
+  const voiceIdleLabel = settings.voiceMode === "ptt" ? "Pulsar para hablar" : "Iniciar llamada";
   const template = [
-    { label: "Abrir o cerrar\tCtrl+Alt+Espacio", click: () => sendCommand({ action: "toggleExpand" }) },
     {
-      label: overlayState.callPhase === "idle" ? "Iniciar llamada\tCtrl+Mayús+G" : "Colgar\tCtrl+Mayús+G",
-      click: () => sendCommand({ action: "toggleVoiceCall" })
+      label: `Abrir o cerrar\t${cardShortcut}`,
+      click: () => {
+        revealOverlay({ focus: true });
+        sendCommand({ action: "toggleExpand" });
+      }
+    },
+    {
+      label: overlayState.callPhase === "idle" ? `${voiceIdleLabel}\t${voiceShortcut}` : `Colgar\t${voiceShortcut}`,
+      click: () => {
+        revealOverlay({ focus: true });
+        sendCommand({ action: "toggleVoiceCall" });
+      }
     },
     { type: "separator" }
   ];
@@ -613,6 +651,7 @@ function rebuildTrayMenu() {
       visible: app.isPackaged,
       click: (menuItem) => setWindowsOpensAtLogin(menuItem.checked)
     },
+    { label: "Settings", click: () => openSettingsWindow() },
     { type: "separator" },
     { label: "Salir", click: () => app.quit() }
   );
@@ -621,7 +660,10 @@ function rebuildTrayMenu() {
 }
 
 function syncExpandedShortcuts() {
-  const askBeforeSwitch = overlayState.isOpen && overlayState.callPhase !== "idle" && !overlayState.isTyping;
+  // Off by default. Left, Right, and Escape stay with the game unless the user opts in.
+  // The page still handles them when the card itself is focused.
+  const allowGlobal = settings.globalNavKeys === true;
+  const askBeforeSwitch = allowGlobal && overlayState.isOpen && overlayState.callPhase !== "idle" && !overlayState.isTyping;
   for (const accelerator of ["Left", "Right"]) {
     if (askBeforeSwitch) {
       if (!globalShortcut.isRegistered(accelerator)) {
@@ -633,7 +675,7 @@ function syncExpandedShortcuts() {
     }
   }
 
-  const hangupEscape = overlayState.isOpen && overlayState.callPhase !== "idle";
+  const hangupEscape = allowGlobal && overlayState.isOpen && overlayState.callPhase !== "idle";
   if (hangupEscape) {
     if (!globalShortcut.isRegistered("Escape")) {
       globalShortcut.register("Escape", () => sendCommand({ action: "escape" }));
@@ -715,11 +757,13 @@ function createNotchWindow() {
   });
   notchWindow.webContents.on("did-finish-load", () => {
     sendCommand({ action: "setNotchGeometry", notchWidth: 185, notchHeight: 32 });
+    notchWindow.webContents.send("settings-changed", presentSettings(settings));
   });
 
   notchWindow.once("ready-to-show", () => {
     placeWindow();
-    notchWindow.show();
+    applyCardFocus();
+    notchWindow.showInactive();
     notchWindow.setIgnoreMouseEvents(false);
     ignoringMouse = false;
   });
@@ -727,24 +771,257 @@ function createNotchWindow() {
   notchWindow.loadURL(SERVER_URL);
 }
 
-function registerGlobalHotkeys() {
-  const toggleOk = globalShortcut.register("Control+Alt+Space", () => {
-    if (!notchWindow || notchWindow.isDestroyed()) return;
+function revealOverlay({ focus = false } = {}) {
+  if (!notchWindow || notchWindow.isDestroyed()) return;
+  const activate = focus || settings.hotkeysFocusOverlay;
+  if (activate) {
+    if (notchWindow.isMinimized()) notchWindow.restore();
     notchWindow.show();
     notchWindow.focus();
-    sendCommand({ action: "toggleExpand" });
-  });
-  const voiceOk = globalShortcut.register("Control+Shift+G", () => {
-    if (!notchWindow || notchWindow.isDestroyed()) return;
-    notchWindow.show();
-    notchWindow.focus();
-    sendCommand({ action: "toggleVoiceCall" });
-  });
-  if (!toggleOk) {
-    console.error("[gb-notch] Could not register Ctrl+Alt+Space. Another app already owns that shortcut.");
+    return;
   }
-  if (!voiceOk) {
-    console.error("[gb-notch] Could not register Ctrl+Shift+G.");
+  // Show and raise the card without activating it, so a fullscreen game keeps focus.
+  notchWindow.showInactive();
+}
+
+function applyCardFocus() {
+  if (!notchWindow || notchWindow.isDestroyed()) return;
+  notchWindow.setFocusable(settings.allowCardFocus !== false);
+}
+
+function openSettingsWindow() {
+  if (settingsWindow && !settingsWindow.isDestroyed()) {
+    settingsWindow.show();
+    settingsWindow.focus();
+    return;
+  }
+  settingsWindow = new BrowserWindow({
+    width: 560,
+    height: 760,
+    minWidth: 420,
+    minHeight: 560,
+    title: "GrokBot-Notch Settings",
+    autoHideMenuBar: true,
+    show: false,
+    backgroundColor: "#141414",
+    webPreferences: {
+      preload: path.join(__dirname, "preload.cjs"),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true
+    }
+  });
+  settingsWindow.once("ready-to-show", () => {
+    if (!settingsWindow || settingsWindow.isDestroyed()) return;
+    settingsWindow.show();
+    settingsWindow.focus();
+  });
+  settingsWindow.on("closed", () => {
+    settingsWindow = null;
+    hotkeysSuspended = false;
+  });
+  settingsWindow.loadURL("http://127.0.0.1:4789/windows-settings.html");
+}
+
+function broadcastSettings(presented) {
+  for (const win of BrowserWindow.getAllWindows()) {
+    if (!win.isDestroyed()) win.webContents.send("settings-changed", presented);
+  }
+}
+
+function commitSettings(next) {
+  settings = saveSettings(settingsPath, next);
+  applyRuntimeSettings();
+  const presented = presentSettings(settings);
+  broadcastSettings(presented);
+  return presented;
+}
+
+function shortcutChords() {
+  return [
+    { id: "toggleCard", ...settings.toggleCard },
+    { id: "voice", ...settings.voice }
+  ];
+}
+
+function dispatchChord(event) {
+  if (event.id === "toggleCard") {
+    if (event.phase !== "down") return;
+    revealOverlay({ focus: false });
+    sendCommand({ action: "toggleExpand" });
+    return;
+  }
+  if (event.id !== "voice") return;
+  revealOverlay({ focus: false });
+  if (settings.voiceMode === "ptt") {
+    sendCommand({ action: event.phase === "down" ? "pttDown" : "pttUp" });
+    return;
+  }
+  if (event.phase === "down") sendCommand({ action: "toggleVoiceCall" });
+}
+
+function clearFallbackRegistrations() {
+  for (const accelerator of fallbackAccelerators) {
+    if (globalShortcut.isRegistered(accelerator)) globalShortcut.unregister(accelerator);
+  }
+  fallbackAccelerators = [];
+  shortcutFallback = false;
+}
+
+function registerFallbackAccelerator(accelerator, handler) {
+  if (!accelerator || globalShortcut.isRegistered(accelerator)) return false;
+  const registered = globalShortcut.register(accelerator, handler);
+  if (!registered) console.error("[gb-notch] Could not register", accelerator);
+  return registered;
+}
+
+function registerFallbackShortcuts() {
+  clearFallbackRegistrations();
+  shortcutFallback = true;
+  const toggleAccelerator = toAccelerator(settings.toggleCard);
+  if (registerFallbackAccelerator(toggleAccelerator, () => {
+    revealOverlay({ focus: false });
+    sendCommand({ action: "toggleExpand" });
+  })) {
+    fallbackAccelerators.push(toggleAccelerator);
+  }
+  if (settings.voiceMode === "ptt") return;
+  const voiceAccelerator = toAccelerator(settings.voice);
+  if (registerFallbackAccelerator(voiceAccelerator, () => {
+    revealOverlay({ focus: false });
+    sendCommand({ action: "toggleVoiceCall" });
+  })) {
+    fallbackAccelerators.push(voiceAccelerator);
+  }
+}
+
+function engageShortcutFallback() {
+  if (quitting || watcherReady) return;
+  if (!shortcutFallback) {
+    console.error("[gb-notch] Key watcher unavailable. Toggle shortcuts will use Electron globalShortcut until it starts.");
+  }
+  registerFallbackShortcuts();
+}
+
+function noteWatcherReady() {
+  if (watcherReady) return;
+  watcherReady = true;
+  watcherFailures = 0;
+  clearFallbackRegistrations();
+}
+
+function consumeWatcherOutput(text) {
+  keyWatcherBuffer += text;
+  const lines = keyWatcherBuffer.split(/\r?\n/);
+  keyWatcherBuffer = lines.pop() || "";
+  for (const line of lines) {
+    if (line.trim() === "ready") {
+      noteWatcherReady();
+      continue;
+    }
+    const states = parseKeyStateLine(line);
+    if (!states) continue;
+    noteWatcherReady();
+    const sample = chordEdges(shortcutChords(), previousChordDown, states);
+    previousChordDown = sample.nextDown;
+    if (hotkeysSuspended) continue;
+    for (const event of sample.events) dispatchChord(event);
+  }
+}
+
+function stopKeyWatcher() {
+  const child = keyWatcher;
+  keyWatcher = null;
+  watcherReady = false;
+  keyWatcherBuffer = "";
+  previousChordDown = null;
+  if (watcherRestartTimer) {
+    clearTimeout(watcherRestartTimer);
+    watcherRestartTimer = null;
+  }
+  if (!child) return;
+  child.removeAllListeners();
+  child.stdout?.removeAllListeners();
+  child.stderr?.removeAllListeners();
+  if (child.pid && process.platform === "win32") {
+    spawn("taskkill", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true });
+    return;
+  }
+  child.kill();
+}
+
+function keyScriptPath() {
+  return app.isPackaged
+    ? path.join(bridgeRoot(), "windows", "key-state.ps1")
+    : path.join(__dirname, "key-state.ps1");
+}
+
+function startKeyWatcher() {
+  if (quitting || keyWatcher) return;
+  if (process.platform !== "win32") {
+    engageShortcutFallback();
+    return;
+  }
+  const virtualKeys = watchedVirtualKeys(settings).join(",");
+  keyWatcherBuffer = "";
+  previousChordDown = null;
+  watcherReady = false;
+  keyWatcher = spawn(
+    "powershell.exe",
+    ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", keyScriptPath(), "-VirtualKeys", virtualKeys],
+    { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] }
+  );
+  keyWatcher.stdout.on("data", (chunk) => consumeWatcherOutput(chunk.toString()));
+  keyWatcher.on("error", (error) => {
+    console.error("[gb-notch] key watcher:", error.message);
+  });
+  keyWatcher.stderr.on("data", (chunk) => {
+    const text = chunk.toString().trim();
+    if (text) console.error("[gb-notch] key watcher:", text);
+  });
+  keyWatcher.on("exit", () => {
+    keyWatcher = null;
+    watcherReady = false;
+    if (quitting) return;
+    watcherFailures += 1;
+    if (watcherFailures >= 3) {
+      engageShortcutFallback();
+      return;
+    }
+    watcherRestartTimer = setTimeout(() => {
+      watcherRestartTimer = null;
+      if (!quitting && !keyWatcher) startKeyWatcher();
+    }, 500);
+  });
+}
+
+function syncKeyWatcher() {
+  const nextSignature = JSON.stringify([settings.toggleCard, settings.voice]);
+  if (watcherSignature === nextSignature && (keyWatcher || shortcutFallback)) return;
+  watcherSignature = nextSignature;
+  watcherFailures = 0;
+  stopKeyWatcher();
+  if (shortcutFallback) registerFallbackShortcuts();
+  startKeyWatcher();
+}
+
+function applyRuntimeSettings() {
+  syncKeyWatcher();
+  if (shortcutFallback) registerFallbackShortcuts();
+  syncExpandedShortcuts();
+  applyCardFocus();
+  rebuildTrayMenu();
+}
+
+function loadSavedSettings() {
+  settingsPath = path.join(app.getPath("userData"), "settings.json");
+  settings = loadSettings(settingsPath);
+  if (!fs.existsSync(settingsPath)) {
+    try {
+      settings = saveSettings(settingsPath, settings);
+    } catch (error) {
+      console.error("[gb-notch] Could not write settings:", error.message);
+    }
   }
 }
 
@@ -756,14 +1033,13 @@ if (!gotLock) {
   app.quit();
 } else {
   app.on("second-instance", () => {
-    if (!notchWindow || notchWindow.isDestroyed()) return;
-    notchWindow.show();
-    notchWindow.focus();
+    revealOverlay({ focus: true });
     sendCommand({ action: "toggleExpand" });
   });
 
   app.whenReady().then(async () => {
     rememberWindowsStartupChoice();
+    loadSavedSettings();
     session.defaultSession.setPermissionRequestHandler((_webContents, permission, callback) => {
       callback(permission === "media" || permission === "microphone" || permission === "audioCapture");
     });
@@ -776,6 +1052,24 @@ if (!gotLock) {
     });
     ipcMain.on("notch-drag-end", () => {
       finishWindowDrag();
+    });
+
+    ipcMain.handle("settings-get", () => presentSettings(settings));
+    ipcMain.handle("settings-set", (_event, patch) => {
+      const result = validateSettingsPatch(settings, patch);
+      if (!result.ok) {
+        return { ok: false, error: result.error, settings: presentSettings(settings) };
+      }
+      try {
+        return { ok: true, error: "", settings: commitSettings(result.settings) };
+      } catch (error) {
+        console.error("[gb-notch] Could not save settings:", error.message);
+        return { ok: false, error: "Could not save settings.", settings: presentSettings(settings) };
+      }
+    });
+    ipcMain.handle("hotkeys-suspended", (_event, suspended) => {
+      hotkeysSuspended = Boolean(suspended);
+      return true;
     });
 
     ipcMain.on("notch-host", (_event, payload) => {
@@ -827,23 +1121,23 @@ if (!gotLock) {
 
     tray = new Tray(createTrayIcon());
     tray.on("click", () => {
-      if (!notchWindow || notchWindow.isDestroyed()) return;
-      notchWindow.show();
-      notchWindow.focus();
+      revealOverlay({ focus: true });
       sendCommand({ action: "toggleExpand" });
     });
-    rebuildTrayMenu();
     createNotchWindow();
     ensureMouseButtonWatcher();
-    registerGlobalHotkeys();
+    applyRuntimeSettings();
     cursorTimer = setInterval(updateMousePassthrough, 32);
   });
 }
 
 app.on("will-quit", () => {
+  quitting = true;
   globalShortcut.unregisterAll();
   if (cursorTimer) clearInterval(cursorTimer);
   if (dragTimer) clearInterval(dragTimer);
+  if (watcherRestartTimer) clearTimeout(watcherRestartTimer);
+  stopKeyWatcher();
   if (mouseWatcher && !mouseWatcher.killed) mouseWatcher.kill();
   stopBridgeProcess();
 });

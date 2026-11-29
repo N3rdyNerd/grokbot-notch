@@ -9,6 +9,8 @@ import {
   pointerToGaze,
   renderStillSvg
 } from "/motion-lab.js";
+import { applyOutputSink, resolveMirrorDeviceId } from "/audio-routing.js";
+import { createTalkGate } from "/talk-gate.js";
 
 const isNativeHost =
   Boolean(window.webkit?.messageHandlers?.notchHost) ||
@@ -65,12 +67,105 @@ const SOUNDS = {
 for (const s of Object.values(SOUNDS)) {
   s.volume = 0.4;
 }
+
+const hostPreferences = {
+  voiceMode: "toggle",
+  outputDeviceId: "",
+  mirrorOutputDeviceId: "",
+  inputDeviceId: ""
+};
+let pushToTalkHeld = false;
+
+function activeMirrorDeviceId() {
+  return resolveMirrorDeviceId(hostPreferences.outputDeviceId, hostPreferences.mirrorOutputDeviceId);
+}
+
+async function routeElement(element, deviceId) {
+  try {
+    await applyOutputSink(element, deviceId);
+  } catch (error) {
+    console.error("[gb-notch] Could not use that audio device:", error?.message || error);
+  }
+}
+
+function mirrorHtmlSound(element) {
+  const mirrorId = activeMirrorDeviceId();
+  if (!mirrorId || typeof HTMLMediaElement === "undefined" || typeof HTMLMediaElement.prototype.setSinkId !== "function") return;
+  const mirror = new Audio(element.currentSrc || element.src);
+  mirror.volume = element.volume;
+  routeElement(mirror, mirrorId).then(() => {
+    mirror.play().catch(() => {});
+  });
+}
+
+function attachMirrorOutput(ctx) {
+  const mirrorId = activeMirrorDeviceId();
+  if (!ctx || !mirrorId || typeof HTMLMediaElement === "undefined" || typeof HTMLMediaElement.prototype.setSinkId !== "function") {
+    return null;
+  }
+  try {
+    const node = ctx.createMediaStreamDestination();
+    const element = new Audio();
+    element.srcObject = node.stream;
+    routeElement(element, mirrorId).then(() => element.play().catch(() => {}));
+    return { node, element };
+  } catch {
+    return null;
+  }
+}
+
+function releaseMirror(mirror) {
+  if (!mirror) return;
+  try {
+    mirror.element.pause();
+    mirror.element.srcObject = null;
+  } catch {}
+}
+
+async function routeContext(ctx) {
+  try {
+    await applyOutputSink(ctx, hostPreferences.outputDeviceId);
+  } catch (error) {
+    console.error("[gb-notch] Could not use that audio device:", error?.message || error);
+  }
+}
+
+function microphoneConstraints(deviceId = hostPreferences.inputDeviceId) {
+  const audio = {
+    channelCount: 1,
+    echoCancellation: true,
+    noiseSuppression: true,
+    autoGainControl: true
+  };
+  if (deviceId) audio.deviceId = { exact: deviceId };
+  return { audio };
+}
+
+async function openMicrophone() {
+  try {
+    return await navigator.mediaDevices.getUserMedia(microphoneConstraints());
+  } catch (error) {
+    if (!hostPreferences.inputDeviceId) throw error;
+    return navigator.mediaDevices.getUserMedia(microphoneConstraints(""));
+  }
+}
+
 function playUiSound(name) {
   try {
     const snd = SOUNDS[name];
     if (!snd) return;
-    snd.currentTime = 0;
-    snd.play().catch(() => {});
+    const start = () => {
+      try {
+        snd.currentTime = 0;
+        snd.play().catch(() => {});
+        mirrorHtmlSound(snd);
+      } catch {}
+    };
+    if (hostPreferences.outputDeviceId) {
+      routeElement(snd, hostPreferences.outputDeviceId).finally(start);
+      return;
+    }
+    start();
   } catch {}
 }
 
@@ -100,11 +195,19 @@ function playCallChime(kind = "connect") {
     const ctx = new AudioContext({ sampleRate });
     const buf = ctx.createBuffer(1, samples.length, sampleRate);
     buf.copyToChannel(samples, 0);
-    const src = ctx.createBufferSource();
-    src.buffer = buf;
-    src.connect(ctx.destination);
-    src.onended = () => ctx.close().catch(() => {});
-    src.start();
+    const start = () => {
+      const mirror = attachMirrorOutput(ctx);
+      const src = ctx.createBufferSource();
+      src.buffer = buf;
+      src.connect(ctx.destination);
+      if (mirror) src.connect(mirror.node);
+      src.onended = () => {
+        ctx.close().catch(() => {});
+        releaseMirror(mirror);
+      };
+      src.start();
+    };
+    routeContext(ctx).finally(start);
   } catch {
     playUiSound(kind === "connect" ? "chimeA" : "chimeB");
   }
@@ -515,6 +618,7 @@ class VoiceAudioPipeline {
     this.speakingSpans = new Map();
     this.playbackCursor = 0;
     this.speechDrainedResolvers = [];
+    this.mirror = null;
   }
 
   async start(existingStream = null) {
@@ -534,9 +638,7 @@ class VoiceAudioPipeline {
       return;
     }
 
-    this.stream = existingStream || await navigator.mediaDevices.getUserMedia({
-      audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true }
-    });
+    this.stream = existingStream || await openMicrophone();
     try {
       this.ctx = new AudioContext({ sampleRate: 24000, latencyHint: "interactive" });
     } catch {
@@ -545,6 +647,8 @@ class VoiceAudioPipeline {
     if (this.ctx.state === "suspended") {
       await this.ctx.resume();
     }
+    await routeContext(this.ctx);
+    this.mirror = attachMirrorOutput(this.ctx);
     const source = this.ctx.createMediaStreamSource(this.stream);
     this.processor = this.ctx.createScriptProcessor(2048, 1, 1);
     this.processor.onaudioprocess = (ev) => {
@@ -616,6 +720,7 @@ class VoiceAudioPipeline {
     const src = this.ctx.createBufferSource();
     src.buffer = buffer;
     src.connect(this.ctx.destination);
+    if (this.mirror) src.connect(this.mirror.node);
 
     const startAt = Math.max(this.ctx.currentTime, this.playbackCursor);
     src.start(startAt);
@@ -680,8 +785,17 @@ class VoiceAudioPipeline {
     });
   }
 
+  async updateRouting() {
+    if (this.useNativeAudio || !this.ctx) return;
+    await routeContext(this.ctx);
+    releaseMirror(this.mirror);
+    this.mirror = attachMirrorOutput(this.ctx);
+  }
+
   stop() {
     this.dropScheduledSpeechForBargeIn();
+    releaseMirror(this.mirror);
+    this.mirror = null;
     if (this.useNativeAudio) {
       postNativeMessage({ type: "audioStop" });
       return;
@@ -780,9 +894,7 @@ async function startVoiceCall() {
   let primedMicStream = null;
   try {
     if (!window.webkit?.messageHandlers?.notchHost) {
-      primedMicStream = await navigator.mediaDevices.getUserMedia({
-        audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true }
-      });
+      primedMicStream = await openMicrophone();
     }
     const startRes = await apiFetch("/api/voice/start", {
       method: "POST",
@@ -818,16 +930,20 @@ async function startVoiceCall() {
     let invitedModel = false;
     let callerIsSpeaking = false;
     let theyTalkedOverThisResponse = false;
+    const manualTurn = hostPreferences.voiceMode === "ptt";
+    const queuedAudio = [];
+    const talkGate = createTalkGate({
+      held: manualTurn ? pushToTalkHeld : true,
+      socketOpen: false
+    });
+    let forwardMicFrame = () => {};
 
     const audioPipeline = new VoiceAudioPipeline({
-      onPcm16Base64: (base64) => {
-        if (session.closed || voiceStartWasReplaced(generation) || state.call.isMuted || ws.readyState !== WebSocket.OPEN) return;
-        ws.send(JSON.stringify({ type: "input_audio_buffer.append", audio: base64 }));
-      },
+      onPcm16Base64: (base64) => forwardMicFrame(base64),
       onSpeechEnded: () => {
         if (state.call.phase === "live" && state.call.activity === "agent-speaking") {
           state.call.activity = "quiet";
-          state.statusCaption = "Listening";
+          state.statusCaption = manualTurn && !pushToTalkHeld ? "Hold to talk" : "Listening";
           renderPouch();
         }
       },
@@ -859,28 +975,104 @@ async function startVoiceCall() {
     };
     openVoiceSessions.add(session);
 
+    function flushQueuedAudio() {
+      if (ws.readyState !== WebSocket.OPEN) return;
+      for (const chunk of queuedAudio.splice(0)) {
+        ws.send(JSON.stringify({ type: "input_audio_buffer.append", audio: chunk }));
+      }
+    }
+
+    function commitManualTurn() {
+      if (!manualTurn || ws.readyState !== WebSocket.OPEN) return;
+      flushQueuedAudio();
+      ws.send(JSON.stringify({ type: "input_audio_buffer.commit" }));
+      ws.send(JSON.stringify({ type: "response.create" }));
+      callerIsSpeaking = false;
+      state.call.activity = "agent-thinking";
+      state.statusCaption = "Thinking…";
+      renderPouch();
+    }
+
+    function interruptForTalk() {
+      callerIsSpeaking = true;
+      theyTalkedOverThisResponse = true;
+      const botIsBusy = Boolean(session.greetingTimer) || state.call.activity === "agent-speaking" || state.call.activity === "agent-thinking";
+      if (session.greetingTimer) {
+        clearTimeout(session.greetingTimer);
+        session.greetingTimer = null;
+      }
+      const cuts = audioPipeline.dropScheduledSpeechForBargeIn();
+      queuedAudio.length = 0;
+      if (ws.readyState === WebSocket.OPEN) {
+        if (botIsBusy) ws.send(JSON.stringify({ type: "response.cancel" }));
+        for (const cut of cuts) {
+          ws.send(JSON.stringify({
+            type: "conversation.item.truncate",
+            item_id: cut.itemId,
+            content_index: cut.contentIndex,
+            audio_end_ms: cut.audioEndMs
+          }));
+        }
+        ws.send(JSON.stringify({ type: "input_audio_buffer.clear" }));
+      }
+      state.call.activity = "caller-speaking";
+      state.statusCaption = "Talking…";
+      renderPouch();
+    }
+
+    forwardMicFrame = (base64) => {
+      if (session.closed || voiceStartWasReplaced(generation) || state.call.isMuted) return;
+      if (!manualTurn) {
+        if (ws.readyState !== WebSocket.OPEN) return;
+        ws.send(JSON.stringify({ type: "input_audio_buffer.append", audio: base64 }));
+        return;
+      }
+      const action = talkGate.onAudioFrame();
+      if (action === "drop") return;
+      if (action === "queue" || ws.readyState !== WebSocket.OPEN) {
+        if (ws.readyState !== WebSocket.OPEN) talkGate.setSocketOpen(false);
+        queuedAudio.push(base64);
+        if (queuedAudio.length > 500) queuedAudio.shift();
+        return;
+      }
+      ws.send(JSON.stringify({ type: "input_audio_buffer.append", audio: base64 }));
+    };
+
+    session.setTalking = (held) => {
+      if (!manualTurn) return;
+      const result = talkGate.setHeld(Boolean(held));
+      if (result.interrupt) interruptForTalk();
+      else if (result.commit) commitManualTurn();
+    };
+    activeSession = session;
+
     ws.addEventListener("open", () => {
       if (session.closed || voiceStartWasReplaced(generation)) return;
-      if (invitedModel || ws.readyState !== WebSocket.OPEN) return;
-      invitedModel = true;
-      ws.send(JSON.stringify({
-        type: "session.update",
-        session: {
-          ...realtimeVoiceConfig(bot),
-          resumption: { enabled: true },
-          instructions: plan.instructions,
-          turn_detection: { type: "server_vad" },
-          tools: plan.tools
-        }
-      }));
-
-      session.greetingTimer = setTimeout(() => {
-        if (session.closed || callerIsSpeaking || ws.readyState !== WebSocket.OPEN) return;
+      if (!invitedModel && ws.readyState === WebSocket.OPEN) {
+        invitedModel = true;
         ws.send(JSON.stringify({
-          type: "response.create",
-          response: { instructions: plan.greeting.direction }
+          type: "session.update",
+          session: {
+            ...realtimeVoiceConfig(bot),
+            resumption: { enabled: true },
+            instructions: plan.instructions,
+            turn_detection: manualTurn ? null : { type: "server_vad" },
+            tools: plan.tools
+          }
         }));
-      }, 350);
+        if (!manualTurn) {
+          session.greetingTimer = setTimeout(() => {
+            if (session.closed || callerIsSpeaking || ws.readyState !== WebSocket.OPEN) return;
+            ws.send(JSON.stringify({
+              type: "response.create",
+              response: { instructions: plan.greeting.direction }
+            }));
+          }, 350);
+        }
+      }
+      const opened = manualTurn ? talkGate.setSocketOpen(true) : { flush: false, commit: false };
+      if (manualTurn && opened.commit) commitManualTurn();
+      else if (manualTurn && opened.flush) flushQueuedAudio();
     });
 
     ws.addEventListener("message", async (ev) => {
@@ -901,7 +1093,7 @@ async function startVoiceCall() {
         case "session.updated": {
           if (state.call.phase !== "live") {
             state.call.phase = "live";
-            state.statusCaption = "Listening";
+            state.statusCaption = manualTurn && !pushToTalkHeld ? "Hold to talk" : "Listening";
             playCallChime("connect");
             renderPouch();
           }
@@ -995,6 +1187,9 @@ async function startVoiceCall() {
         case "response.cancelled": {
           if (state.call.activity !== "caller-speaking") {
             state.call.activity = "quiet";
+            if (manualTurn && !pushToTalkHeld && (state.statusCaption === "Thinking…" || state.statusCaption === "Talking…")) {
+              state.statusCaption = "Hold to talk";
+            }
             renderPouch();
           }
           break;
@@ -1003,6 +1198,7 @@ async function startVoiceCall() {
     });
 
     ws.addEventListener("close", () => {
+      talkGate.setSocketOpen(false);
       if (session.closed) return;
       if (activeSession === session) {
         stopVoiceCall({ silentChime: false });
@@ -1011,7 +1207,6 @@ async function startVoiceCall() {
       closeVoiceSession(session);
     });
 
-    activeSession = session;
     await audioPipeline.start(primedMicStream);
     primedMicStream = null;
     if (session.closed || voiceStartWasReplaced(generation)) {
@@ -1539,6 +1734,20 @@ window.__notchCommand = async (cmd) => {
         await stopVoiceCall();
       }
       break;
+    case "pttDown":
+      pushToTalkHeld = true;
+      hostPreferences.voiceMode = "ptt";
+      if (!state.expanded) setExpanded(true);
+      if (state.call.phase === "idle") {
+        await startVoiceCall();
+      } else {
+        activeSession?.setTalking?.(true);
+      }
+      break;
+    case "pttUp":
+      pushToTalkHeld = false;
+      activeSession?.setTalking?.(false);
+      break;
     case "nextBot":
       requestBotCycle(1);
       break;
@@ -1636,7 +1845,35 @@ async function refreshBootstrap() {
   } catch {}
 }
 
+function applyHostPreferences(prefs) {
+  if (!prefs || typeof prefs !== "object") return;
+  hostPreferences.voiceMode = prefs.voiceMode === "ptt" ? "ptt" : "toggle";
+  hostPreferences.outputDeviceId = typeof prefs.outputDeviceId === "string" ? prefs.outputDeviceId : "";
+  hostPreferences.mirrorOutputDeviceId = typeof prefs.mirrorOutputDeviceId === "string" ? prefs.mirrorOutputDeviceId : "";
+  hostPreferences.inputDeviceId = typeof prefs.inputDeviceId === "string" ? prefs.inputDeviceId : "";
+  if (prefs.labels && window.grokbotNotchHost) {
+    const cardShortcut = prefs.labels.toggleCard || "Ctrl+Alt+Space";
+    const voiceShortcut = prefs.labels.voice || "Ctrl+Shift+G";
+    dom.collapsedBar.title = `Show or hide the card (${cardShortcut})`;
+    dom.botCharacterBtn.title = hostPreferences.voiceMode === "ptt"
+      ? `Hold to talk (${voiceShortcut})`
+      : `Start or stop voice (${voiceShortcut})`;
+  }
+  for (const sound of Object.values(SOUNDS)) {
+    routeElement(sound, hostPreferences.outputDeviceId);
+  }
+  activeSession?.audioPipeline?.updateRouting?.();
+}
+
+function installHostPreferences() {
+  const host = window.grokbotNotchHost;
+  if (!host || typeof host.getSettings !== "function") return Promise.resolve();
+  host.onSettings?.(applyHostPreferences);
+  return host.getSettings().then(applyHostPreferences).catch(() => {});
+}
+
 async function init() {
+  await installHostPreferences();
   try {
     state.compact = localStorage.getItem("grokbot-notch-size") === "compact";
   } catch {

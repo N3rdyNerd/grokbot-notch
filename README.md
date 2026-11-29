@@ -82,13 +82,27 @@ npm start
 
 Quit from the tray icon. That also stops the local bridge.
 
+#### Settings, push-to-talk, and Discord
+
+Open **Settings** from the tray icon. Shortcuts, voice mode, and audio devices are saved in the app userData folder as `settings.json`. On a normal install that is `%APPDATA%\grokbot-notch\settings.json`.
+
+**Shortcuts.** Click a shortcut, then press the combination. Escape cancels. The defaults stay **Ctrl+Alt+Space** (show or hide the card) and **Ctrl+Shift+G** (voice). The companion watches those keys with `GetAsyncKeyState`, so a hold is a hold, and a key VoiceAttack injects with SendInput counts, including while a fullscreen game has focus. Pick a key the game does not use. F13–F24 are a good fit. The shortcut is also delivered to the foreground app, because the watcher does not swallow it.
+
+**Push to talk.** Choose **Push to talk**. Hold the voice shortcut to send the microphone. Release it to end the turn and let the bot answer. The call stays up between questions. Hang up from the tray, or click the character. **Toggle call** is the previous behavior: the shortcut starts or ends the call, and the bot decides when you stop talking. The mode applies the next time a call starts.
+
+**The game keeps focus.** Shortcuts show the card with `showInactive` and do not call `focus()`. Turn on **Shortcuts focus the card** only if you want the old behavior. **Clicking the card can focus it** stays on so you can still type; turn it off if a click should not leave the game.
+
+**Bot audio in Discord.** In Settings, set **Speakers** to the device you want to hear, and **Mirror speakers** to a second device if you want both at once (headset plus a VB-Audio Virtual Cable input). The bot's voice and the UI sounds play on both. In Discord, set the input device to the matching cable output (**CABLE Output**). One device is enough if you use Voicemeeter and point **Speakers** at the Voicemeeter input. **Test speakers** plays a short tone on the current choice. **Microphone** is the device the bot hears, and it applies on the next call.
+
+**VoiceAttack.** Add a key down / key up (or a hold) that presses the same voice shortcut for as long as the HOTAS button is held. A one-shot tap is only long enough for a very short phrase. The companion sees that injected key while Star Citizen is in the foreground. If the game runs as administrator and the shortcut never fires, run GrokBot-Notch as administrator too.
+
 #### How to use it
 
 The closed circle only shows the bot mark. Click it, or press **Ctrl+Alt+Space**, to open the card. The same shortcut closes it again.
 
 The dotted grip is the only place that moves the card. The rest of the card is for talking, typing, and settings. A **− / +** button switches between a short card and a taller one. The gear sets that bot's voice, speed, and language. Those choices stick for that bot.
 
-Click the character, or press **Ctrl+Shift+G**, to start or end a voice call. Allow the microphone if Windows asks. While you are on a call, the arrow keys do not switch bots by themselves. They ask first: hang up and move to the other bot, yes or no. **Yes** hangs up and leaves that bot selected. **No**, or **Escape**, drops the question and keeps the call. Choosing a bot from the tray menu is a deliberate click, so that one does switch immediately and starts the call with the bot you picked.
+Click the character, or press **Ctrl+Shift+G**, to start or end a voice call. Allow the microphone if Windows asks. While the card is focused and you are on a call, the arrow keys do not switch bots by themselves. They ask first: hang up and move to the other bot, yes or no. **Yes** hangs up and leaves that bot selected. **No**, or **Escape**, drops the question and keeps the call. Choosing a bot from the tray menu is a deliberate click, so that one does switch immediately and starts the call with the bot you picked.
 
 | What you want | How |
 | :--- | :--- |
@@ -96,11 +110,12 @@ Click the character, or press **Ctrl+Shift+G**, to start or end a voice call. Al
 | Move it | Drag the dotted grip |
 | Shorter or taller card | **− / +** |
 | Voice, speed, language | Gear |
-| Start or end a call | Click the character, or **Ctrl+Shift+G** |
+| Start or end a call | Click the character, or **Ctrl+Shift+G** in toggle mode |
+| Push to talk | Hold the voice shortcut (Settings → Push to talk). Release it to send the question |
 | Previous or next bot | **Left / Right** while the card is focused and you are not on a call. The on-screen **< / >** do the same |
 | Accidental arrow during a call | Confirm **Sí** or **No** on the card. **Escape** means no |
 | Type | Click the waves, or type a letter while the card is focused, then **Enter** |
-| Hang up from anywhere | **Escape** while a call is active, or **Ctrl+Shift+G** |
+| Hang up | Voice shortcut in toggle mode, the tray, or click the character. **Escape** hangs up when the card is focused |
 | Close settings, clear typing, hang up, or collapse | **Escape**, in that order, when the card is focused |
 | Quit | Tray icon |
 
@@ -110,7 +125,7 @@ The Mac app is unchanged. For day-to-day work, `npm start` still launches Electr
 
 The packaged file is a Windows NSIS installer named GrokBot-Notch, so it does not use the official Grok Bot name. `npm run build:win` draws `build/icon.ico` from the red mark, downloads the official Node 22 Windows binary, then electron-builder installs `windows/host.cjs` as `GrokBot-Notch.exe` and leaves `server.mjs`, `public/`, the DPAPI helper, and `node.exe` beside it in `resources`. The installed app starts that bundled Node, not whatever happens to be on PATH, and writes the bridge log to `%APPDATA%\GrokBot Notch\bridge.log`. On the first launch it calls `setLoginItemSettings({ openAtLogin: true })`, so Windows starts GrokBot-Notch at sign-in. Quit still stops that Node process and the children it started. The page talks to the shell through `window.grokbotNotchHost` in `windows/preload.cjs`. It does not pretend to be the Mac `webkit.messageHandlers.notchHost`, so voice stays in the page instead of calling a Swift audio engine that is not there.
 
-The window is transparent, frameless, always on top, and absent from the taskbar. It is not dragged by the operating system (`movable: false`). The page reports the card's rectangle, and the shell resizes the window to that rectangle so clicks land on the widget. Mouse click-through is off. A hidden PowerShell helper (`windows/mouse-button.ps1`) only reports whether the left button is down and whether the cursor is on the grip. The actual move uses Electron's cursor, in DIP pixels, compared with where the drag started. Mixing PowerShell's DPI-unaware coordinates with `setPosition` walks the widget off the second monitor and makes it drift while the mouse is still. If Windows snaps the window by the same amount the cursor appears to move, that snap is absorbed instead of applied again.
+The window is transparent, frameless, always on top, and absent from the taskbar. It is not dragged by the operating system (`movable: false`). The page reports the card's rectangle, and the shell resizes the window to that rectangle so clicks land on the widget. Mouse click-through is off. A hidden PowerShell helper (`windows/mouse-button.ps1`) only reports whether the left button is down and whether the cursor is on the grip. A second helper (`windows/key-state.ps1`) polls the configured shortcuts so push-to-talk can see the key go up. Settings live in Electron userData as `settings.json`, separate from the window-position file. The actual move uses Electron's cursor, in DIP pixels, compared with where the drag started. Mixing PowerShell's DPI-unaware coordinates with `setPosition` walks the widget off the second monitor and makes it drift while the mouse is still. If Windows snaps the window by the same amount the cursor appears to move, that snap is absorbed instead of applied again.
 
 The saved corner is `%APPDATA%\GrokBot Notch\window-position.json`. A saved point is kept only when that corner is on some display. Hotkeys do not snap the card back. If the open card is wider than the monitor, it is placed at the left of that monitor's work area.
 
@@ -118,7 +133,7 @@ The launch token for `/api/*` is `%APPDATA%\GrokBot Notch\launch-auth-token`. Gr
 
 A call is one WebSocket plus one microphone pipeline. Starting another call, or confirming a bot change, closes every open socket first. Arrow presses used to overlap those sockets, so several bots stayed on the line and all of them answered. Each attempt has a generation number. A late tool result from an old call cannot hang up the call that replaced it.
 
-Compact or full size is remembered in `localStorage` under `grokbot-notch-size`. Left and Right are global hotkeys only while a call is active, and they only open the confirm question. They are not stolen from other apps while you are idle. Escape is global only during a call, so it can hang up without taking Escape away from every other window the rest of the time.
+Compact or full size is remembered in `localStorage` under `grokbot-notch-size`. Left, Right, and Escape are handled when the card is focused. They are not global unless **Use Left, Right, and Escape globally during a call** is turned on in Settings. That option is off, so a game keeps those keys.
 
 ---
 
@@ -175,8 +190,11 @@ grokbot-notch/
 │   ├── setup.mjs             # Windows/macOS dispatcher for npm run setup
 │   └── start.mjs             # Windows launches Electron; macOS still runs launch.sh
 └── windows/                  # Windows only. The Mac shell does not use these.
-    ├── host.cjs              # Electron window, hotkeys, drag, tray
+    ├── host.cjs              # Electron window, hotkeys, drag, tray, settings
     ├── preload.cjs           # grokbotNotchHost bridge
+    ├── shortcuts.cjs         # Shortcut chords and settings normalization
+    ├── settings-store.cjs    # settings.json in Electron userData
+    ├── key-state.ps1         # Global key up/down for push-to-talk
     └── mouse-button.ps1      # Left-button and grip hit test
 ```
 

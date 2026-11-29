@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>GrokBot-Notch Settings</title>
+    <link rel="stylesheet" href="/windows-settings.css" />
+  </head>
+  <body>
+    <main>
+      <h1>Settings</h1>
+      <p class="lede">Shortcuts work while a game is in front, including keys VoiceAttack holds down. They show the card without taking focus.</p>
+
+      <section>
+        <h2>Shortcuts</h2>
+        <div class="field">
+          <span>Show or hide the card</span>
+          <button id="toggle-card" class="keycap" type="button"></button>
+        </div>
+        <div class="field">
+          <span>Voice</span>
+          <button id="voice" class="keycap" type="button"></button>
+        </div>
+        <p id="capture-hint" class="help" hidden>Press a key combination. Escape cancels.</p>
+        <p id="shortcut-error" class="error" hidden></p>
+        <button id="reset-shortcuts" class="text-button" type="button">Reset shortcuts</button>
+      </section>
+
+      <section>
+        <h2>Voice</h2>
+        <label class="choice"><input id="mode-toggle" type="radio" name="voice-mode" value="toggle" /> Toggle call</label>
+        <p class="help">The voice shortcut starts or ends the call. The bot decides when you have finished talking.</p>
+        <label class="choice"><input id="mode-ptt" type="radio" name="voice-mode" value="ptt" /> Push to talk</label>
+        <p class="help">Hold the voice shortcut to send the microphone. Release it and the bot answers. The call stays open until you hang up from the tray or by clicking the character. This applies the next time a call starts.</p>
+      </section>
+
+      <section>
+        <h2>Audio</h2>
+        <label class="field">Speakers
+          <select id="output-device"></select>
+        </label>
+        <label class="field">Mirror speakers
+          <select id="mirror-device"></select>
+        </label>
+        <p class="help">Mirror plays the bot on a second device at the same time. Set Speakers to your headset and Mirror to a VB-Audio cable, then choose that cable as Discord's input. Leave mirror off to use one device, or point Speakers at Voicemeeter.</p>
+        <label class="field">Microphone
+          <select id="input-device"></select>
+        </label>
+        <p class="help">The microphone is used the next time a call starts.</p>
+        <div class="row">
+          <button id="refresh-devices" class="text-button" type="button">Refresh devices</button>
+          <button id="test-sound" class="text-button" type="button">Test speakers</button>
+        </div>
+        <p id="audio-error" class="error" hidden></p>
+      </section>
+
+      <section>
+        <h2>Focus</h2>
+        <label class="choice"><input id="global-nav" type="checkbox" /> Use Left, Right, and Escape globally during a call</label>
+        <p class="help">Off keeps those keys for the game. They still work when the card itself is focused.</p>
+        <label class="choice"><input id="hotkeys-focus" type="checkbox" /> Shortcuts focus the card</label>
+        <p class="help">Off leaves the game focused. The card still appears.</p>
+        <label class="choice"><input id="card-focus" type="checkbox" /> Clicking the card can focus it</label>
+        <p class="help">Turn this off if a click on the card should not pull you out of the game. Typing on the card needs focus.</p>
+      </section>
+    </main>
+    <script type="module" src="/windows-settings.js"></script>
+  </body>
+</html>
