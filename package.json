@@ -29,6 +29,7 @@
     "start": "node scripts/start.mjs",
     "start:mac": "bash scripts/launch.sh",
     "server": "node server.mjs",
+    "test": "node --test windows/shortcuts.test.cjs public/talk-gate.test.mjs",
     "build:mac": "bash scripts/build-mac-app.sh",
     "build:win": "node scripts/fetch-node-win.mjs && node scripts/make-windows-icon.mjs && electron-builder --win nsis"
   },
@@ -39,6 +40,8 @@
     "files": [
       "windows/host.cjs",
       "windows/preload.cjs",
+      "windows/shortcuts.cjs",
+      "windows/settings-store.cjs",
       "package.json"
     ],
     "extraResources": [
@@ -57,6 +60,10 @@
       {
         "from": "windows/mouse-button.ps1",
         "to": "bridge/windows/mouse-button.ps1"
+      },
+      {
+        "from": "windows/key-state.ps1",
+        "to": "bridge/windows/key-state.ps1"
       },
       {
         "from": "build/node/node.exe",
